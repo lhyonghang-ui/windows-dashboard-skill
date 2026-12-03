@@ -1,0 +1,4 @@
+interface:
+  display_name: "Windows 综合数据监控"
+  short_description: "构建和维护 Windows 边缘吸附仪表盘、硬件监控及四款 AI 用量卡片"
+  default_prompt: "使用 $windows-dashboard 调整综合数据监控的界面，并验证边缘吸附与额度显示。"
