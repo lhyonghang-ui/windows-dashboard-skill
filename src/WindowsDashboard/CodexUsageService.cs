@@ -20,17 +20,36 @@ internal sealed class CodexUsageSnapshot
 
 internal sealed class CodexUsageService
 {
-    private readonly string _root = Environment.GetEnvironmentVariable("CODEX_HOME") is { Length: > 0 } home
-        ? home : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+    private readonly string _root;
     private DateTime _historyDate;
     private List<DailyTokens> _history = [];
+
+    internal CodexUsageService(string? root = null)
+    {
+        _root = root ?? Environment.GetEnvironmentVariable("CODEX_HOME")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+    }
 
     public CodexUsageSnapshot Read()
     {
         var today = DateTime.Today; var todayFiles = DayFiles(today).ToList();
-        var recent = Directory.Exists(Path.Combine(_root, "sessions")) ? Directory.EnumerateFiles(Path.Combine(_root, "sessions"), "*.jsonl", SearchOption.AllDirectories).Select(p => new FileInfo(p)).OrderByDescending(f => f.LastWriteTimeUtc).Take(12).ToList() : [];
+        string sessions = Path.Combine(_root, "sessions");
+        IEnumerable<string> active = Directory.Exists(sessions)
+            ? Directory.EnumerateFiles(sessions, "*.jsonl", SearchOption.AllDirectories) : [];
+        var recent = active.Concat(Enumerable.Range(0, 7).SelectMany(offset => DayFiles(today.AddDays(-offset))))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Select(p => new FileInfo(p))
+            .OrderByDescending(f => f.LastWriteTimeUtc).Take(12).ToList();
         TokenEvent? latest = null;
-        foreach (var file in recent) { var item = ReadLatest(file.FullName); if (item is not null && (latest is null || item.Timestamp > latest.Timestamp)) latest = item; }
+        QuotaWindow? fiveHour = null;
+        QuotaWindow? week = null;
+        foreach (var file in recent)
+        {
+            var item = ReadLatest(file.FullName, readQuotas: true);
+            if (item is null) continue;
+            if (item.HasUsage && (latest is null || item.Timestamp > latest.Timestamp)) latest = item;
+            fiveHour = NewestQuota(fiveHour, item.FiveHour);
+            week = NewestQuota(week, item.Week);
+        }
         long todayTotal = 0; foreach (var file in todayFiles) todayTotal += ReadLatest(file)?.TotalTokens ?? 0;
         if (_historyDate != today)
         {
@@ -43,9 +62,9 @@ internal sealed class CodexUsageService
             WindowLabel = latest?.WindowMinutes switch { 300 => "5 小时额度", 10080 => "每周额度", > 0 => $"{latest.WindowMinutes} 分钟额度", _ => "套餐额度" },
             UsedPercent = latest?.UsedPercent ?? 0, ResetText = FormatReset(latest?.ResetsAt ?? 0), CurrentTotal = latest?.TotalTokens ?? 0, TodayTotal = todayTotal,
             SevenDays = _history.Append(new DailyTokens("今天", todayTotal)).ToList(),
-            FiveHour = latest?.FiveHour,
-            Week = latest?.Week,
-            UpdatedAt = latest?.Timestamp
+            FiveHour = fiveHour,
+            Week = week,
+            UpdatedAt = NewestQuota(fiveHour, week)?.ObservedAt
         };
     }
 
@@ -57,13 +76,20 @@ internal sealed class CodexUsageService
         if (Directory.Exists(archive)) foreach (var file in Directory.EnumerateFiles(archive, $"rollout-{day:yyyy-MM-dd}*.jsonl")) yield return file;
     }
 
-    private static TokenEvent? ReadLatest(string path)
+    private static QuotaWindow? NewestQuota(QuotaWindow? first, QuotaWindow? second) =>
+        first is null || second?.ObservedAt > first.ObservedAt ? second : first;
+
+    private static TokenEvent? ReadLatest(string path, bool readQuotas = false)
     {
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var size = (int)Math.Min(4 * 1024 * 1024, stream.Length); stream.Seek(-size, SeekOrigin.End); var buffer = new byte[size]; stream.ReadExactly(buffer);
             var lines = Encoding.UTF8.GetString(buffer).Split('\n');
+            TokenEvent? latestUsage = null;
+            TokenEvent? latestQuota = null;
+            QuotaWindow? fiveHour = null;
+            QuotaWindow? week = null;
             for (var i = lines.Length - 1; i >= 0; i--)
             {
                 if (!lines[i].Contains("token_count", StringComparison.Ordinal)) continue;
@@ -73,12 +99,24 @@ internal sealed class CodexUsageService
                     var root = doc.RootElement;
                     var payload = root.GetProperty("payload");
                     if (payload.GetProperty("type").GetString() != "token_count") continue;
-                    var usage = payload.GetProperty("info").GetProperty("total_token_usage");
+                    var time = root.GetProperty("timestamp").GetDateTimeOffset();
+                    long? total = null;
+                    if (payload.TryGetProperty("info", out var info) && info.ValueKind == JsonValueKind.Object &&
+                        info.TryGetProperty("total_token_usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
+                        usage.TryGetProperty("total_tokens", out var tokens) && tokens.ValueKind == JsonValueKind.Number &&
+                        tokens.TryGetInt64(out long count)) total = count;
                     var token = new TokenEvent
                     {
-                        Timestamp = root.GetProperty("timestamp").GetDateTimeOffset(),
-                        TotalTokens = usage.GetProperty("total_tokens").GetInt64()
+                        Timestamp = time,
+                        TotalTokens = total.GetValueOrDefault(),
+                        HasUsage = total.HasValue
                     };
+                    if (total.HasValue) latestUsage ??= token;
+                    if (!readQuotas)
+                    {
+                        if (latestUsage is not null) return latestUsage;
+                        continue;
+                    }
                     if (payload.TryGetProperty("rate_limits", out var limits) &&
                         limits.ValueKind == JsonValueKind.Object &&
                         limits.TryGetProperty("primary", out var primary) && primary.ValueKind == JsonValueKind.Object)
@@ -88,10 +126,20 @@ internal sealed class CodexUsageService
                     if (limits.ValueKind == JsonValueKind.Object && limits.TryGetProperty("secondary", out var secondary) &&
                         secondary.ValueKind == JsonValueKind.Object)
                         ReadQuota(secondary, fallbackMinutes: 10080, token);
-                    return token;
+                    if (token.FiveHour is not null || token.Week is not null) latestQuota ??= token;
+                    fiveHour = NewestQuota(fiveHour, token.FiveHour);
+                    week = NewestQuota(week, token.Week);
+                    if (latestUsage is not null && fiveHour is not null && week is not null) break;
                 }
                 catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException) { }
             }
+            var latest = latestUsage ?? latestQuota;
+            if (latest is not null)
+            {
+                latest.FiveHour = fiveHour;
+                latest.Week = week;
+            }
+            return latest;
         }
         catch { }
         return null;
@@ -105,7 +153,8 @@ internal sealed class CodexUsageService
             period.TryGetInt32(out int value) ? value : fallbackMinutes;
         long unix = source.TryGetProperty("resets_at", out var reset) && reset.ValueKind == JsonValueKind.Number &&
             reset.TryGetInt64(out long raw) && raw is > 0 and <= 253402300799 ? raw : 0;
-        var quota = new QuotaWindow(percent, unix > 0 ? DateTimeOffset.FromUnixTimeSeconds(unix) : null);
+        var quota = new QuotaWindow(percent, unix > 0 ? DateTimeOffset.FromUnixTimeSeconds(unix) : null)
+            { ObservedAt = token.Timestamp };
         if (minutes == 300) token.FiveHour = quota;
         if (minutes == 10080) token.Week = quota;
         if (token.WindowMinutes > 0) return;
@@ -119,5 +168,5 @@ internal sealed class CodexUsageService
         if (unix <= 0 || unix > 253402300799) return "--"; var left = DateTimeOffset.FromUnixTimeSeconds(unix) - DateTimeOffset.UtcNow;
         if (left.TotalSeconds <= 0) return "即将重置"; if (left.TotalDays >= 1) return $"{(int)left.TotalDays}天 {left.Hours}小时"; if (left.TotalHours >= 1) return $"{(int)left.TotalHours}小时 {left.Minutes}分"; return $"{Math.Max(1, (int)Math.Ceiling(left.TotalMinutes))}分钟";
     }
-    private sealed class TokenEvent { public DateTimeOffset Timestamp { get; init; } public long TotalTokens { get; init; } public double UsedPercent { get; set; } public int WindowMinutes { get; set; } public long ResetsAt { get; set; } public QuotaWindow? FiveHour { get; set; } public QuotaWindow? Week { get; set; } }
+    private sealed class TokenEvent { public DateTimeOffset Timestamp { get; init; } public long TotalTokens { get; init; } public bool HasUsage { get; init; } public double UsedPercent { get; set; } public int WindowMinutes { get; set; } public long ResetsAt { get; set; } public QuotaWindow? FiveHour { get; set; } public QuotaWindow? Week { get; set; } }
 }

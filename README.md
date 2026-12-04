@@ -12,9 +12,9 @@
 
 | 服务 | 数据来源 |
 | --- | --- |
-| ChatGPT / Codex | 本机 Codex 日志提供可用的 5 小时、周额度及 Token 统计 |
-| Claude | 可接入 Claude Code 状态栏，也可手动录入 |
-| Antigravity | 手动录入账号实际显示的额度 |
+| ChatGPT / Codex | 自动读取本机日志的 5 小时、周额度及 Token 统计。只记录 Token 的日志条目不会清空上一笔额度 |
+| Claude | 配置 Claude Code 状态栏后自动读取，也可手动录入 |
+| Antigravity | 配置 Antigravity CLI 状态栏后自动读取指定配额组，也可手动录入 |
 | Gemini | 手动录入账号实际显示的周期和额度 |
 
 ## 构建并运行
@@ -40,20 +40,36 @@ dotnet publish .\src\WindowsDashboard\WindowsDashboard.csproj -c Release -r win-
 
 > $windows-dashboard 请在保留四边吸附与额度读取方式的前提下，把网络下载卡片改成带趋势图的版本。
 
-## Claude Code 接入
+## 自动接入 CLI 用量
 
-将 [`scripts/claude-statusline.ps1`](scripts/claude-statusline.ps1) 复制到长期保留的位置。在 Claude Code 的 `~/.claude/settings.json` 里合并下面的配置，将路径替换成实际文件位置。已有自定义状态栏时，可把脚本调用合并进现有命令。
+先构建或发布仪表盘，再把示例中的路径替换为实际 EXE 路径。启动对应 CLI 后，仪表盘会在收到状态栏用量数据后自动刷新。已有自定义状态栏时，可以把仪表盘命令合并到现有命令中。
+
+在 Claude Code 的 `~/.claude/settings.json` 中合并以下配置。也兼容原有的 [Claude 状态栏脚本](scripts/claude-statusline.ps1)。
 
 ```json
 {
   "statusLine": {
     "type": "command",
-    "command": "powershell.exe -NoProfile -File \"C:\\Tools\\claude-statusline.ps1\""
+    "command": "\"C:\\Tools\\WindowsDashboard.exe\" --statusline claude"
   }
 }
 ```
 
-状态栏脚本只保存额度百分比与重置时间。Windows 应用从本机 Codex 会话记录提取用量字段，手动录入和 Claude 状态均保存在本机。
+在 Antigravity CLI 的 `~/.gemini/antigravity-cli/settings.json` 中合并以下配置。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "\"C:\\Tools\\WindowsDashboard.exe\" --statusline antigravity",
+    "stack_with_default": true
+  }
+}
+```
+
+Antigravity 默认读取 `gemini-weekly`，以及能明确识别的同组 5 小时额度。也可在 `--statusline antigravity` 之后按顺序传入 5 小时和周配额 ID。
+
+状态栏接入只保存额度百分比与重置时间，手动录入数据也保存在本机。Gemini 网页及桌面订阅额度可通过仪表盘的「录入额度」手动填写。
 
 ## 许可
 

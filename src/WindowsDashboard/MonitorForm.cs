@@ -37,7 +37,9 @@ internal sealed class MonitorForm : Form
     private int tick, driveCount = -1;
     private AiQuotaEntry? codexQuota;
     private AiQuotaEntry? claudeQuota;
+    private AiQuotaEntry? antigravityQuota;
     private Dictionary<string, AiQuotaEntry> manualQuotas = [];
+    private int manualQuotaRevision;
 
     public MonitorForm()
     {
@@ -66,7 +68,7 @@ internal sealed class MonitorForm : Form
             else
                 e.Graphics.DrawLine(line, box.Width * .30f, box.Height / 2f, box.Width * .70f, box.Height / 2f);
         };
-        editButton.Click += (_, _) => EditAiQuotas();
+        editButton.Click += (_, _) => RequestQuotaEditor();
         menuButton.Click += (_, _) => ContextMenuStrip!.Show(menuButton, new(0, menuButton.Height));
         closeButton.Click += (_, _) => Close();
         dashboard.MouseDown += (_, e) =>
@@ -279,6 +281,7 @@ internal sealed class MonitorForm : Form
         try
         {
             bool readCodex = force || tick++ % 7 == 0;
+            int quotaRevision = manualQuotaRevision;
             var snapshot = await Task.Run(() =>
             {
                 var hardware = sensors.Read();
@@ -293,13 +296,15 @@ internal sealed class MonitorForm : Form
                 }
                 Dictionary<string, AiQuotaEntry>? manual = null;
                 AiQuotaEntry? claude = null;
+                AiQuotaEntry? antigravity = null;
                 if (readCodex)
                 {
                     claude = AiQuotaService.ReadClaude();
+                    antigravity = AiQuotaService.ReadAntigravity();
                     try { manual = AiQuotaService.ReadManual(); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
                 }
-                return (hardware, system, usage, manual, claude);
+                return (hardware, system, usage, manual, claude, antigravity);
             });
             if (IsDisposed) return;
             dashboard.SetHardware(snapshot.hardware);
@@ -317,7 +322,9 @@ internal sealed class MonitorForm : Form
                 dashboard.Codex = snapshot.usage ?? new();
                 codexQuota = new(snapshot.usage?.FiveHour, snapshot.usage?.Week, snapshot.usage?.UpdatedAt);
                 claudeQuota = snapshot.claude;
-                if (snapshot.manual is not null) manualQuotas = snapshot.manual;
+                antigravityQuota = snapshot.antigravity;
+                if (snapshot.manual is not null && quotaRevision == manualQuotaRevision)
+                    manualQuotas = snapshot.manual;
             }
             UpdateAiQuotas();
             dashboard.Status = snapshot.system is null ? "部分数据不可用" : "实时更新";
@@ -336,7 +343,13 @@ internal sealed class MonitorForm : Form
         foreach (var provider in AiQuotaService.Providers)
         {
             var manual = manualQuotas.GetValueOrDefault(provider);
-            var automatic = provider switch { "ChatGPT / Codex" => codexQuota, "Claude" => claudeQuota, _ => null };
+            var automatic = provider switch
+            {
+                "ChatGPT / Codex" => codexQuota,
+                "Claude" => claudeQuota,
+                "Antigravity" => antigravityQuota,
+                _ => null
+            };
             var shortQuota = SelectWindow(automatic?.Short, automatic?.UpdatedAt, manual?.Short, manual?.UpdatedAt);
             var weekQuota = SelectWindow(automatic?.Week, automatic?.UpdatedAt, manual?.Week, manual?.UpdatedAt);
             string source = shortQuota.Auto || weekQuota.Auto
@@ -353,26 +366,32 @@ internal sealed class MonitorForm : Form
     private static (QuotaWindow? Window, bool Auto, bool Manual) SelectWindow(
         QuotaWindow? automatic, DateTimeOffset? autoTime, QuotaWindow? manual, DateTimeOffset? manualTime)
     {
-        if (manual is not null && (automatic is null || manualTime > autoTime))
+        if (manual is not null && (automatic is null || manualTime > (automatic.ObservedAt ?? autoTime)))
             return (manual, false, true);
         return automatic is null ? (null, false, false) : (automatic, true, false);
     }
 
+    private void RequestQuotaEditor()
+    {
+        if (editingQuota) return;
+        editingQuota = true;
+        BeginInvoke(EditAiQuotas);
+    }
+
     private void EditAiQuotas()
     {
-        if (collapsed) SetCollapsed(false);
-        using var editor = new QuotaEditor(manualQuotas);
-        editingQuota = true;
         try
         {
-            if (editor.ShowDialog(this) != DialogResult.OK) return;
-            AiQuotaService.SaveManual(editor.Entries);
-            manualQuotas = editor.Entries;
-            UpdateAiQuotas();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            MessageBox.Show(this, ex.Message, "额度保存失败");
+            if (collapsed) SetCollapsed(false);
+            using var editor = new QuotaEditor(manualQuotas, entries =>
+            {
+                AiQuotaService.SaveManual(entries);
+                manualQuotaRevision++;
+                manualQuotas = entries;
+                UpdateAiQuotas();
+            }) { TopMost = TopMost };
+            editor.Shown += (_, _) => editor.Activate();
+            editor.ShowDialog(this);
         }
         finally
         {
@@ -398,7 +417,7 @@ internal sealed class MonitorForm : Form
                 MessageBox.Show(this, "当前 Windows 权限无法更改开机启动。", "开机启动");
             }
         };
-        var edit = new ToolStripMenuItem("录入 AI 额度", null, (_, _) => EditAiQuotas());
+        var edit = new ToolStripMenuItem("录入 AI 额度", null, (_, _) => RequestQuotaEditor());
         var reset = new ToolStripMenuItem("吸附到右上方", null, (_, _) => DockRight(CurrentDockScreen()));
         var exit = new ToolStripMenuItem("退出", null, (_, _) => Close());
         menu.Items.AddRange([top, clickThroughMenu, startup, reset, edit, new ToolStripSeparator(), exit]);

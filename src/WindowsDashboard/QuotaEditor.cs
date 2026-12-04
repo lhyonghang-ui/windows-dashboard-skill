@@ -3,15 +3,14 @@ namespace DesktopHardwareMonitor;
 internal sealed class QuotaEditor : Form
 {
     private readonly Dictionary<string, (WindowInput Short, WindowInput Week)> inputs = [];
-    internal Dictionary<string, AiQuotaEntry> Entries { get; private set; } = [];
-
-    internal QuotaEditor(Dictionary<string, AiQuotaEntry> entries)
+    internal QuotaEditor(Dictionary<string, AiQuotaEntry> entries, Action<Dictionary<string, AiQuotaEntry>> saveEntries)
     {
         Text = "录入 AI 额度";
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
+        ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new(610, 333);
         var help = new Label
@@ -51,7 +50,16 @@ internal sealed class QuotaEditor : Form
                             ? previous?.UpdatedAt : DateTimeOffset.Now);
                 }
             }
-            Entries = result;
+            try
+            {
+                saveEntries(result);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(this, $"暂时无法保存额度。你可以保留当前输入并重试。\n\n{ex.Message}",
+                    "额度保存失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             DialogResult = DialogResult.OK;
         };
         Controls.AddRange([save, cancel]);
@@ -68,8 +76,10 @@ internal sealed class QuotaEditor : Form
             Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd HH:mm",
             ShowCheckBox = true, Bounds = new(410, y, 172, 22)
         };
-        if (quota?.ResetAt is { } date) reset.Value = date.LocalDateTime;
-        reset.Checked = quota?.ResetAt is not null;
+        DateTime? savedDate = quota?.ResetAt?.LocalDateTime;
+        bool dateFits = savedDate >= reset.MinDate && savedDate <= reset.MaxDate;
+        if (dateFits) reset.Value = savedDate!.Value;
+        reset.Checked = dateFits;
         Controls.AddRange([percent, reset]);
         return new(percent, reset);
     }

@@ -1,9 +1,12 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DesktopHardwareMonitor;
 
 internal sealed record QuotaWindow(double UsedPercent, DateTimeOffset? ResetAt)
 {
+    [JsonIgnore]
+    internal DateTimeOffset? ObservedAt { get; init; }
     public string Display()
     {
         if (!double.IsFinite(UsedPercent) || UsedPercent is < 0 or > 100) return "—";
@@ -26,25 +29,29 @@ internal static class AiQuotaService
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopHardwareMonitor");
     private static readonly string ManualPath = Path.Combine(DirectoryPath, "ai-quotas.json");
     private static readonly string ClaudePath = Path.Combine(DirectoryPath, "claude-usage.json");
+    private static readonly string AntigravityPath = Path.Combine(DirectoryPath, "antigravity-usage.json");
 
-    internal static Dictionary<string, AiQuotaEntry> ReadManual()
+    internal static Dictionary<string, AiQuotaEntry> ReadManual(string? path = null)
     {
         try
         {
-            return JsonSerializer.Deserialize<Dictionary<string, AiQuotaEntry>>(File.ReadAllText(ManualPath)) ?? [];
+            return JsonSerializer.Deserialize<Dictionary<string, AiQuotaEntry>>(File.ReadAllText(path ?? ManualPath)) ?? [];
         }
         catch (FileNotFoundException) { return []; }
         catch (DirectoryNotFoundException) { return []; }
     }
 
-    internal static void SaveManual(Dictionary<string, AiQuotaEntry> entries)
+    internal static void SaveManual(Dictionary<string, AiQuotaEntry> entries, string? path = null)
+        => WriteSnapshot(path ?? ManualPath, entries);
+
+    private static void WriteSnapshot<T>(string destination, T data)
     {
-        Directory.CreateDirectory(DirectoryPath);
-        string temporary = ManualPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(entries));
-            File.Move(temporary, ManualPath, overwrite: true);
+            File.WriteAllText(temporary, JsonSerializer.Serialize(data));
+            File.Move(temporary, destination, overwrite: true);
         }
         finally
         {
@@ -52,14 +59,70 @@ internal static class AiQuotaService
         }
     }
 
-    internal static AiQuotaEntry? ReadClaude()
+    internal static AiQuotaEntry? ReadClaude() => ReadStatusLine(ClaudePath);
+
+    internal static AiQuotaEntry? ReadAntigravity() => ReadStatusLine(AntigravityPath);
+
+    internal static void CaptureStatusLine(string provider, string payload, string? outputPath = null,
+        string? fiveHourBucket = null, string weeklyBucket = "gemini-weekly")
+    {
+        using var document = JsonDocument.Parse(payload);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return;
+        QuotaWindow? shortWindow;
+        QuotaWindow? week;
+        if (provider == "claude")
+        {
+            if (!root.TryGetProperty("rate_limits", out var limits)) return;
+            shortWindow = ReadStatusWindow(limits, "five_hour");
+            week = ReadStatusWindow(limits, "seven_day");
+        }
+        else
+        {
+            if (!root.TryGetProperty("product", out var product) || product.ValueKind != JsonValueKind.String ||
+                product.GetString() != "antigravity" || !root.TryGetProperty("quota", out var buckets) ||
+                buckets.ValueKind != JsonValueKind.Object) return;
+            week = ReadAntigravityBucket(buckets, weeklyBucket);
+            shortWindow = fiveHourBucket is not null
+                ? ReadAntigravityBucket(buckets, fiveHourBucket)
+                : weeklyBucket.EndsWith("-weekly", StringComparison.Ordinal)
+                    ? new[] { "5h", "5-hour", "5-hours", "five-hour" }
+                        .Select(suffix => ReadAntigravityBucket(buckets, weeklyBucket[..^6] + suffix))
+                        .FirstOrDefault(quota => quota is not null)
+                    : null;
+        }
+
+        if (shortWindow is null && week is null) return;
+        var rates = new Dictionary<string, object>();
+        if (shortWindow is not null) rates["five_hour"] = StatusWindow(shortWindow);
+        if (week is not null) rates["seven_day"] = StatusWindow(week);
+        WriteSnapshot(outputPath ?? (provider == "claude" ? ClaudePath : AntigravityPath), new { rate_limits = rates });
+    }
+
+    private static object StatusWindow(QuotaWindow quota) =>
+        new { used_percentage = quota.UsedPercent, resets_at = quota.ResetAt?.ToUnixTimeSeconds() };
+
+    private static QuotaWindow? ReadAntigravityBucket(JsonElement buckets, string name)
+    {
+        if (!buckets.TryGetProperty(name, out var bucket) || bucket.ValueKind != JsonValueKind.Object ||
+            (bucket.TryGetProperty("disabled", out var disabled) && disabled.ValueKind == JsonValueKind.True) ||
+            !bucket.TryGetProperty("remaining_fraction", out var value) || value.ValueKind != JsonValueKind.Number ||
+            !value.TryGetDouble(out double remaining) || !double.IsFinite(remaining) || remaining is < 0 or > 1)
+            return null;
+        DateTimeOffset? reset = null;
+        if (bucket.TryGetProperty("reset_time", out var time) && time.ValueKind == JsonValueKind.String &&
+            time.TryGetDateTimeOffset(out var parsed)) reset = parsed;
+        return new(Math.Round(100 * (1 - remaining), 2), reset);
+    }
+
+    private static AiQuotaEntry? ReadStatusLine(string path)
     {
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(ClaudePath));
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
             if (!doc.RootElement.TryGetProperty("rate_limits", out var rates)) return null;
-            return new(ReadClaudeWindow(rates, "five_hour"), ReadClaudeWindow(rates, "seven_day"),
-                File.GetLastWriteTimeUtc(ClaudePath));
+            return new(ReadStatusWindow(rates, "five_hour"), ReadStatusWindow(rates, "seven_day"),
+                File.GetLastWriteTimeUtc(path));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
@@ -67,7 +130,7 @@ internal static class AiQuotaService
         }
     }
 
-    private static QuotaWindow? ReadClaudeWindow(JsonElement rates, string name)
+    private static QuotaWindow? ReadStatusWindow(JsonElement rates, string name)
     {
         if (rates.ValueKind != JsonValueKind.Object || !rates.TryGetProperty(name, out var window) ||
             window.ValueKind != JsonValueKind.Object ||
