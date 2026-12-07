@@ -1,45 +1,61 @@
-using System.Drawing.Drawing2D;
+﻿using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Win32;
 
 namespace DesktopHardwareMonitor;
 
+internal sealed record DashboardQuota(string Name, QuotaWindow? Short, QuotaWindow? Week, string Source);
+
+/// <summary>
+/// The window: where it sits, docking and folding to an edge, the hotkey and the data. What it
+/// shows is a web page (web/ in the repository, built into wwwroot) drawn by WebView2.
+/// </summary>
 internal sealed class MonitorForm : Form
 {
     private const int HotkeyId = 0x4242, WsExTransparent = 0x20, GwlExStyle = -20;
+    private const int DesignWidth = 1280, BaseHeight = 806;
+    private const string PageHost = "dashboard.local";
+    private static readonly Color PageBackground = Color.FromArgb(236, 236, 240);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
     private readonly SensorService sensors = new();
     private readonly SystemActivityService activity = new();
     private readonly CodexUsageService codex = new();
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1200 };
     private readonly System.Windows.Forms.Timer dockTimer = new() { Interval = 60 };
-    private readonly DashboardSurface dashboard = new() { Dock = DockStyle.Fill };
+    private readonly WebView2 page = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = PageBackground };
     private readonly Panel dockTab = new()
     {
         Dock = DockStyle.Fill, Visible = false, Cursor = Cursors.Hand,
-        AccessibleName = "悬停展开监控面板", BackColor = Color.FromArgb(66, 100, 155)
+        AccessibleName = "悬停展开监控面板", BackColor = Color.FromArgb(10, 132, 255)
     };
-    private readonly Button editButton = MakeButton("录入额度", "录入 AI 额度");
-    private readonly Button menuButton = MakeButton("•••", "窗口设置");
-    private readonly Button closeButton = MakeButton("×", "退出");
-    private ToolStripMenuItem clickThroughMenu = null!;
-    private Font? compactButtonFont;
-    private Font? iconButtonFont;
-    private double buttonScale;
-    private Point dragOrigin;
-    private Point dragStart;
-    private bool dragging, clickThrough, hotkeyRegistered, refreshing;
-    private bool dragMoved, collapsed, editingQuota;
+    private readonly Queue<float?> cpuHistory = new();
+    private ToolStripMenuItem topMenu = null!, clickThroughMenu = null!, startupMenu = null!;
+    private double layoutScale = 1;
+    private Point moveStart;
+    private bool dragging, clickThrough, hotkeyRegistered, refreshing, pageReady;
+    private bool dragMoved, collapsed, pageBusy;
     private ScreenEdge? dockEdge = ScreenEdge.Right;
     private Rectangle expandedBounds;
     private Rectangle dockArea;
     private string? dockScreenName;
     private long? pointerLeftAt;
     private int tick, driveCount = -1;
+    private SensorSnapshot hardware = new();
+    private ActivitySnapshot? system;
+    private CodexUsageSnapshot codexUsage = new();
+    private string status = "正在读取";
+    private IReadOnlyList<DashboardQuota> quotas = [];
     private AiQuotaEntry? codexQuota;
     private AiQuotaEntry? claudeQuota;
     private AiQuotaEntry? antigravityQuota;
     private Dictionary<string, AiQuotaEntry> manualQuotas = [];
     private int manualQuotaRevision;
+
+    private int DesignHeight => BaseHeight + Math.Max(0, (system?.Drives.Count ?? 0) - 3) * 25;
 
     public MonitorForm()
     {
@@ -47,18 +63,16 @@ internal sealed class MonitorForm : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
-        BackColor = DashboardSurface.Background;
+        BackColor = PageBackground;
         TopMost = true;
-        Controls.Add(dashboard);
+        Controls.Add(page);
         Controls.Add(dockTab);
-        dashboard.Controls.AddRange([editButton, menuButton, closeButton]);
         BuildMenu();
-        dashboard.ContextMenuStrip = ContextMenuStrip;
         dockTab.ContextMenuStrip = ContextMenuStrip;
         dockTab.Paint += (_, e) =>
         {
             var box = dockTab.ClientRectangle;
-            using var line = new Pen(Color.FromArgb(196, 218, 249), Math.Max(1f, DeviceDpi / 96f))
+            using var line = new Pen(Color.White, Math.Max(1f, DeviceDpi / 96f))
             {
                 StartCap = LineCap.Round, EndCap = LineCap.Round
             };
@@ -68,33 +82,6 @@ internal sealed class MonitorForm : Form
             else
                 e.Graphics.DrawLine(line, box.Width * .30f, box.Height / 2f, box.Width * .70f, box.Height / 2f);
         };
-        editButton.Click += (_, _) => RequestQuotaEditor();
-        menuButton.Click += (_, _) => ContextMenuStrip!.Show(menuButton, new(0, menuButton.Height));
-        closeButton.Click += (_, _) => Close();
-        dashboard.MouseDown += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Left) return;
-            dragging = true;
-            dragMoved = false;
-            dragStart = dragOrigin = Cursor.Position;
-            dashboard.Capture = true;
-        };
-        dashboard.MouseMove += (_, _) =>
-        {
-            if (!dragging) return;
-            var position = Cursor.Position;
-            if (!dragMoved && Math.Abs(position.X - dragStart.X) < 4 && Math.Abs(position.Y - dragStart.Y) < 4)
-                return;
-            dragMoved = true;
-            Location = new(Left + position.X - dragOrigin.X, Top + position.Y - dragOrigin.Y);
-            dragOrigin = position;
-        };
-        dashboard.MouseUp += (_, _) =>
-        {
-            FinishDrag();
-            dashboard.Capture = false;
-        };
-        dashboard.MouseCaptureChanged += (_, _) => FinishDrag();
         DockRight(Screen.PrimaryScreen ?? Screen.FromPoint(Cursor.Position));
         DpiChanged += (_, _) => BeginInvoke(() => RefreshLayout());
         timer.Tick += async (_, _) => await RefreshAll();
@@ -115,6 +102,7 @@ internal sealed class MonitorForm : Form
             clickThroughMenu.Enabled = hotkeyRegistered;
             timer.Start();
             dockTimer.Start();
+            await StartPage();
             await RefreshAll(true);
         };
         FormClosed += (_, _) =>
@@ -123,60 +111,228 @@ internal sealed class MonitorForm : Form
             dockTimer.Dispose();
             UnregisterHotKey(Handle, HotkeyId);
             if (!refreshing) sensors.Dispose();
-            compactButtonFont?.Dispose();
-            iconButtonFont?.Dispose();
         };
     }
 
-    private static Button MakeButton(string text, string name)
+    /* ---------------- the page ---------------- */
+
+    private async Task StartPage()
     {
-        var button = new Button
+        string root = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+        if (!File.Exists(Path.Combine(root, "index.html")))
         {
-            Text = text,
-            AccessibleName = name,
-            FlatStyle = FlatStyle.Flat,
-            Cursor = Cursors.Hand,
-            BackColor = Color.FromArgb(239, 245, 253),
-            ForeColor = Color.FromArgb(34, 52, 78),
-            UseVisualStyleBackColor = false
-        };
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = Color.White;
-        button.SizeChanged += (_, _) =>
+            MessageBox.Show(this, "找不到界面文件 wwwroot\\index.html。\n请先在 web 目录运行 npm install 和 npm run build，再重新生成程序。",
+                "综合数据监控", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Close();
+            return;
+        }
+        try
         {
-            if (button.Width < 2 || button.Height < 2) return;
-            var old = button.Region;
-            using var shape = DashboardSurface.Round(button.ClientRectangle, button.Height / 3f);
-            button.Region = new Region(shape);
-            old?.Dispose();
+            string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DesktopHardwareMonitor", "WebView2");
+            var environment = await CoreWebView2Environment.CreateAsync(null, data);
+            await page.EnsureCoreWebView2Async(environment);
+        }
+        catch (Exception ex) when (ex is WebView2RuntimeNotFoundException or COMException or IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show(this, "这台电脑缺少 Microsoft Edge WebView2 运行时，界面无法显示。\n请从微软官网安装 “WebView2 Runtime” 后重试。\n\n" + ex.Message,
+                "综合数据监控", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Close();
+            return;
+        }
+        var web = page.CoreWebView2;
+        web.Settings.AreDefaultContextMenusEnabled = false;
+        web.Settings.AreBrowserAcceleratorKeysEnabled = false;
+        web.Settings.IsZoomControlEnabled = false;
+        web.Settings.IsStatusBarEnabled = false;
+        web.Settings.IsPinchZoomEnabled = false;
+#if !DEBUG
+        web.Settings.AreDevToolsEnabled = false;
+#endif
+        web.SetVirtualHostNameToFolderMapping(PageHost, root, CoreWebView2HostResourceAccessKind.Deny);
+        // Links never open inside the dashboard.
+        web.NewWindowRequested += (_, e) => e.Handled = true;
+        web.NavigationStarting += (_, e) =>
+        {
+            if (!e.Uri.StartsWith($"https://{PageHost}/", StringComparison.OrdinalIgnoreCase)) e.Cancel = true;
         };
-        return button;
+        web.WebMessageReceived += (_, e) => OnPageMessage(e.WebMessageAsJson);
+        web.ProcessFailed += (_, _) => { pageReady = false; BeginInvoke(() => page.Reload()); };
+        ApplyZoom();
+        web.Navigate($"https://{PageHost}/index.html");
+    }
+
+    private void Post(object message)
+    {
+        if (!pageReady || page.CoreWebView2 is null) return;
+        page.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(message, Json));
+    }
+
+    private void OnPageMessage(string json)
+    {
+        JsonElement message;
+        try { message = JsonDocument.Parse(json).RootElement; }
+        catch (JsonException) { return; }
+        switch (message.TryGetProperty("type", out var type) ? type.GetString() : null)
+        {
+            case "ready":
+                pageReady = true;
+                SendSettings();
+                SendSnapshot();
+                break;
+            case "dragStart":
+                BeginInvoke(() =>
+                {
+                    // Hand the press to Windows as a press on a title bar: it moves the window.
+                    if (MouseButtons != MouseButtons.Left) return;
+                    ReleaseCapture();
+                    SendMessage(Handle, WmNcLButtonDown, HtCaption, IntPtr.Zero);
+                });
+                break;
+            case "busy":
+                pageBusy = message.TryGetProperty("busy", out var busy) && busy.ValueKind == JsonValueKind.True;
+                pointerLeftAt = null;
+                break;
+            case "saveQuotas":
+                SaveQuotas(message);
+                break;
+            case "setting":
+                if (message.TryGetProperty("key", out var key) && message.TryGetProperty("value", out var value))
+                    ApplySetting(key.GetString(), value.ValueKind == JsonValueKind.True);
+                break;
+            case "dockRight":
+                DockRight(CurrentDockScreen());
+                break;
+            case "close":
+                BeginInvoke(Close);
+                break;
+        }
+    }
+
+    private void SendSettings() => Post(new
+    {
+        type = "settings",
+        topMost = TopMost,
+        clickThrough,
+        clickThroughAvailable = hotkeyRegistered,
+        autoStart = IsAutoStart()
+    });
+
+
+    private void SendSnapshot()
+    {
+        static double? N(float? v) => v is { } x && float.IsFinite(x) ? x : null;
+        var h = hardware;
+        Post(new
+        {
+            type = "snapshot",
+            clock = DateTimeOffset.Now,
+            status,
+            hardware = new
+            {
+                cpuLoad = N(h.CpuLoad), cpuTemp = N(h.CpuTemp), cpuPower = N(h.CpuPower),
+                gpuLoad = N(h.GpuLoad), gpuTemp = N(h.GpuTemp), gpuFan = N(h.GpuFan), gpuMemory = N(h.GpuMemory),
+                memoryLoad = N(h.MemoryLoad), memoryUsed = N(h.MemoryUsed), memoryTotal = N(h.MemoryTotal),
+                diskLoad = N(h.DiskLoad), diskRead = N(h.DiskRead), diskWrite = N(h.DiskWrite),
+                fans = h.Fans.Where(f => float.IsFinite(f.Rpm)).Select(f => new { name = f.Name, rpm = f.Rpm })
+            },
+            cpuHistory = cpuHistory.Select(N),
+            activity = system is { } s ? new
+            {
+                down = s.DownloadBytesPerSecond,
+                up = s.UploadBytesPerSecond,
+                diskTotal = s.DiskTotalBytes,
+                diskUsed = s.DiskUsedBytes,
+                network = s.NetworkName,
+                drives = s.Drives.Select(d => new
+                {
+                    name = d.Name, total = d.TotalBytes, used = d.UsedBytes,
+                    kind = d.Kind switch { DriveKind.Ssd => "SSD", DriveKind.Hdd => "HDD", _ => "" }
+                })
+            } : null,
+            codex = new
+            {
+                available = codexUsage.Available,
+                currentTotal = codexUsage.CurrentTotal,
+                todayTotal = codexUsage.TodayTotal,
+                sevenDays = codexUsage.SevenDays.Select(d => new { label = d.Label, total = d.Total })
+            },
+            quotas = quotas.Select(q => new { name = q.Name, @short = q.Short, week = q.Week, source = q.Source }),
+            manual = manualQuotas.ToDictionary(p => p.Key, p => new { @short = p.Value.Short, week = p.Value.Week })
+        });
+    }
+
+    private void SaveQuotas(JsonElement message)
+    {
+        var result = new Dictionary<string, AiQuotaEntry>();
+        try
+        {
+            var entries = message.GetProperty("entries");
+            foreach (string provider in AiQuotaService.Providers)
+            {
+                if (!entries.TryGetProperty(provider, out var entry)) continue;
+                var shortQuota = ReadWindow(entry, "short");
+                var weekQuota = ReadWindow(entry, "week");
+                if (shortQuota is null && weekQuota is null) continue;
+                var previous = manualQuotas.GetValueOrDefault(provider);
+                result[provider] = new(shortQuota, weekQuota,
+                    previous?.Short == shortQuota && previous?.Week == weekQuota ? previous?.UpdatedAt : DateTimeOffset.Now);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            Post(new { type = "saveResult", ok = false, message = "请输入 0 到 100 之间的已用百分比。" });
+            return;
+        }
+        try
+        {
+            AiQuotaService.SaveManual(result);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Post(new { type = "saveResult", ok = false, message = $"暂时无法保存额度，可以保留当前输入并重试。{ex.Message}" });
+            return;
+        }
+        manualQuotaRevision++;
+        manualQuotas = result;
+        UpdateAiQuotas();
+        SendSnapshot();
+        Post(new { type = "saveResult", ok = true });
+    }
+
+    private static QuotaWindow? ReadWindow(JsonElement entry, string name)
+    {
+        if (!entry.TryGetProperty(name, out var window) || window.ValueKind == JsonValueKind.Null) return null;
+        double percent = window.GetProperty("usedPercent").GetDouble();
+        if (!double.IsFinite(percent) || percent is < 0 or > 100) throw new FormatException();
+        DateTimeOffset? reset = window.TryGetProperty("resetAt", out var at) && at.ValueKind == JsonValueKind.String
+            ? DateTimeOffset.Parse(at.GetString()!, System.Globalization.CultureInfo.InvariantCulture).ToLocalTime()
+            : null;
+        return new(percent, reset);
+    }
+
+    /* ---------------- window, docking ---------------- */
+
+    private void ApplyZoom()
+    {
+        // The page is laid out 1280 px wide; zoom it to the window's size.
+        if (page.CoreWebView2 is null) return;
+        page.ZoomFactor = layoutScale / (DeviceDpi / 96d);
     }
 
     private void FitLayout(Rectangle workArea, bool alignRight)
     {
         const int margin = 12;
-        int height = dashboard.DesignHeight;
+        int height = DesignHeight;
         double scale = Math.Max(.1, Math.Min(DeviceDpi / 96d,
-            Math.Min((workArea.Width - margin * 2d) / DashboardSurface.DesignWidth, (workArea.Height - margin * 2d) / height)));
+            Math.Min((workArea.Width - margin * 2d) / DesignWidth, (workArea.Height - margin * 2d) / height)));
         int Px(int value) => (int)Math.Round(value * scale);
-        var size = new Size(Math.Min(Px(DashboardSurface.DesignWidth), workArea.Width),
-            Math.Min(Px(height), workArea.Height));
-        if (Math.Abs(scale - buttonScale) > .0001)
+        var size = new Size(Math.Min(Px(DesignWidth), workArea.Width), Math.Min(Px(height), workArea.Height));
+        if (Math.Abs(scale - layoutScale) > .0001)
         {
-            var oldText = compactButtonFont;
-            var oldIcon = iconButtonFont;
-            compactButtonFont = new("Microsoft YaHei UI", (float)(13 * scale), FontStyle.Bold, GraphicsUnit.Pixel);
-            iconButtonFont = new("Segoe UI", (float)(17 * scale), FontStyle.Regular, GraphicsUnit.Pixel);
-            editButton.Font = compactButtonFont;
-            menuButton.Font = closeButton.Font = iconButtonFont;
-            oldText?.Dispose();
-            oldIcon?.Dispose();
-            buttonScale = scale;
+            layoutScale = scale;
+            ApplyZoom();
         }
-        editButton.SetBounds(Px(1158), Px(442), Px(98), Px(30));
-        menuButton.SetBounds(Px(1177), Px(34), Px(33), Px(31));
-        closeButton.SetBounds(Px(1218), Px(34), Px(38), Px(31));
         Point proposed = alignRight ? new(workArea.Right - size.Width, workArea.Top + margin) :
             collapsed ? expandedBounds.Location : Location;
         expandedBounds = ScreenDock.Place(workArea, size, proposed, dockEdge, margin);
@@ -221,7 +377,7 @@ internal sealed class MonitorForm : Form
     {
         if (!dockEdge.HasValue || dragging || WindowState == FormWindowState.Minimized) return;
         if (CurrentDockScreen().WorkingArea != dockArea) RefreshLayout();
-        if (editingQuota || ContextMenuStrip?.Visible == true || clickThrough)
+        if (pageBusy || ContextMenuStrip?.Visible == true || clickThrough)
         {
             pointerLeftAt = null;
             return;
@@ -247,7 +403,7 @@ internal sealed class MonitorForm : Form
         collapsed = hide;
         pointerLeftAt = null;
         SuspendLayout();
-        dashboard.Visible = !hide;
+        page.Visible = !hide;
         dockTab.Visible = hide;
         ApplyDockBounds();
         ResumeLayout();
@@ -268,14 +424,15 @@ internal sealed class MonitorForm : Form
     {
         if (Width < 2 || Height < 2) return;
         var old = Region;
-        using var shape = DashboardSurface.Round(ClientRectangle, collapsed ? Math.Min(Width, Height) / 2f : PxForDpi(23));
+        using var shape = Shapes.Round(ClientRectangle, collapsed ? Math.Min(Width, Height) / 2f : PxForDpi(23));
         Region = new Region(shape);
         old?.Dispose();
     }
 
+    /* ---------------- data ---------------- */
+
     private async Task RefreshAll(bool force = false)
     {
-        dashboard.Clock = DateTime.Now;
         if (refreshing) return;
         refreshing = true;
         try
@@ -307,19 +464,21 @@ internal sealed class MonitorForm : Form
                 return (hardware, system, usage, manual, claude, antigravity);
             });
             if (IsDisposed) return;
-            dashboard.SetHardware(snapshot.hardware);
-            if (snapshot.system is { } system)
+            hardware = snapshot.hardware;
+            cpuHistory.Enqueue(hardware.CpuLoad);
+            if (cpuHistory.Count > 50) cpuHistory.Dequeue();
+            if (snapshot.system is { } current)
             {
-                dashboard.Activity = system;
-                if (system.Drives.Count != driveCount)
+                system = current;
+                if (current.Drives.Count != driveCount)
                 {
-                    driveCount = system.Drives.Count;
+                    driveCount = current.Drives.Count;
                     RefreshLayout();
                 }
             }
             if (readCodex)
             {
-                dashboard.Codex = snapshot.usage ?? new();
+                codexUsage = snapshot.usage ?? new();
                 codexQuota = new(snapshot.usage?.FiveHour, snapshot.usage?.Week, snapshot.usage?.UpdatedAt);
                 claudeQuota = snapshot.claude;
                 antigravityQuota = snapshot.antigravity;
@@ -327,8 +486,8 @@ internal sealed class MonitorForm : Form
                     manualQuotas = snapshot.manual;
             }
             UpdateAiQuotas();
-            dashboard.Status = snapshot.system is null ? "部分数据不可用" : "实时更新";
-            dashboard.Invalidate();
+            status = snapshot.system is null ? "部分数据不可用" : "实时更新";
+            if (!collapsed) SendSnapshot();
         }
         finally
         {
@@ -359,8 +518,7 @@ internal sealed class MonitorForm : Form
             if (age is { } date) source += $" · {date.ToLocalTime():M/d HH:mm}";
             cards.Add(new(provider, shortQuota.Window, weekQuota.Window, source));
         }
-        dashboard.Quotas = cards;
-        dashboard.Invalidate();
+        quotas = cards;
     }
 
     private static (QuotaWindow? Window, bool Auto, bool Manual) SelectWindow(
@@ -373,69 +531,78 @@ internal sealed class MonitorForm : Form
 
     private void RequestQuotaEditor()
     {
-        if (editingQuota) return;
-        editingQuota = true;
-        BeginInvoke(EditAiQuotas);
+        if (collapsed) SetCollapsed(false);
+        Activate();
+        Post(new { type = "openQuotaEditor" });
     }
 
-    private void EditAiQuotas()
-    {
-        try
-        {
-            if (collapsed) SetCollapsed(false);
-            using var editor = new QuotaEditor(manualQuotas, entries =>
-            {
-                AiQuotaService.SaveManual(entries);
-                manualQuotaRevision++;
-                manualQuotas = entries;
-                UpdateAiQuotas();
-            }) { TopMost = TopMost };
-            editor.Shown += (_, _) => editor.Activate();
-            editor.ShowDialog(this);
-        }
-        finally
-        {
-            editingQuota = false;
-            pointerLeftAt = null;
-        }
-    }
+    /* ---------------- settings ---------------- */
 
+    /// <summary>The right-click menu of the folded tab; the page has the same choices in its own menu.</summary>
     private void BuildMenu()
     {
         var menu = new ContextMenuStrip();
-        var top = new ToolStripMenuItem("始终置顶") { Checked = true, CheckOnClick = true };
-        top.CheckedChanged += (_, _) => TopMost = top.Checked;
-        clickThroughMenu = new("鼠标穿透") { CheckOnClick = true, Enabled = false };
-        clickThroughMenu.CheckedChanged += (_, _) => SetClickThrough(clickThroughMenu.Checked);
-        var startup = new ToolStripMenuItem("开机启动") { Checked = IsAutoStart(), CheckOnClick = true };
-        startup.Click += (_, _) =>
-        {
-            try { SetAutoStart(startup.Checked); }
-            catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
-            {
-                startup.Checked = IsAutoStart();
-                MessageBox.Show(this, "当前 Windows 权限无法更改开机启动。", "开机启动");
-            }
-        };
+        topMenu = new("始终置顶") { Checked = true };
+        topMenu.Click += (_, _) => ApplySetting("topMost", !topMenu.Checked);
+        clickThroughMenu = new("鼠标穿透") { Enabled = false };
+        clickThroughMenu.Click += (_, _) => ApplySetting("clickThrough", !clickThroughMenu.Checked);
+        startupMenu = new("开机启动") { Checked = IsAutoStart() };
+        startupMenu.Click += (_, _) => ApplySetting("autoStart", !startupMenu.Checked);
         var edit = new ToolStripMenuItem("录入 AI 额度", null, (_, _) => RequestQuotaEditor());
         var reset = new ToolStripMenuItem("吸附到右上方", null, (_, _) => DockRight(CurrentDockScreen()));
         var exit = new ToolStripMenuItem("退出", null, (_, _) => Close());
-        menu.Items.AddRange([top, clickThroughMenu, startup, reset, edit, new ToolStripSeparator(), exit]);
+        menu.Items.AddRange([topMenu, clickThroughMenu, startupMenu, reset, edit, new ToolStripSeparator(), exit]);
         ContextMenuStrip = menu;
+    }
+
+    private void ApplySetting(string? key, bool on)
+    {
+        switch (key)
+        {
+            case "topMost":
+                TopMost = topMenu.Checked = on;
+                break;
+            case "clickThrough":
+                if (hotkeyRegistered) SetClickThrough(on);
+                break;
+            case "autoStart":
+                try { SetAutoStart(on); }
+                catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+                {
+                    MessageBox.Show(this, "当前 Windows 权限无法更改开机启动。", "开机启动");
+                }
+                startupMenu.Checked = IsAutoStart();
+                break;
+        }
+        SendSettings();
     }
 
     private void SetClickThrough(bool on)
     {
         if (on && collapsed) SetCollapsed(false);
-        clickThrough = on;
+        clickThrough = clickThroughMenu.Checked = on;
         var style = GetWindowLong(Handle, GwlExStyle);
         SetWindowLong(Handle, GwlExStyle, on ? style | WsExTransparent : style & ~WsExTransparent);
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == 0x0312 && message.WParam.ToInt32() == HotkeyId && clickThrough)
-            clickThroughMenu.Checked = false;
+        switch (message.Msg)
+        {
+            case 0x0312 when message.WParam.ToInt32() == HotkeyId && clickThrough: // WM_HOTKEY
+                ApplySetting("clickThrough", false);
+                break;
+            case 0x0231: // WM_ENTERSIZEMOVE: a drag from the page has begun.
+                dragging = true;
+                dragMoved = false;
+                moveStart = Location;
+                break;
+            case 0x0232: // WM_EXITSIZEMOVE
+                dragMoved = Location != moveStart;
+                base.WndProc(ref message);
+                FinishDrag();
+                return;
+        }
         base.WndProc(ref message);
     }
 
@@ -463,7 +630,12 @@ internal sealed class MonitorForm : Form
         else key.DeleteValue(StartupValue, false);
     }
 
+    private const int WmNcLButtonDown = 0xA1;
+    private static readonly IntPtr HtCaption = 2;
+
     [DllImport("user32.dll")]static extern bool RegisterHotKey(IntPtr h,int id,uint mod,uint key);[DllImport("user32.dll")]static extern bool UnregisterHotKey(IntPtr h,int id);[DllImport("user32.dll")]static extern int GetWindowLong(IntPtr h,int n);[DllImport("user32.dll")]static extern int SetWindowLong(IntPtr h,int n,int v);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr window);
+    [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 }

@@ -19,7 +19,18 @@
 
 ## 构建并运行
 
-准备 Windows 10 或 11 x64 和 .NET 8 SDK。在仓库根目录执行：
+准备 Windows 10 或 11 x64、.NET 8 SDK 和 Node.js 20 以上。界面是 `web/` 里的网页（React + [Liquid Glass](https://liquidglass.onemorethink.dev) 液态玻璃组件），由 WebView2 显示；Windows 11 自带 WebView2 运行时，Windows 10 如缺少请从微软官网安装。
+
+先构建界面，它会输出到 `src/WindowsDashboard/wwwroot`：
+
+```powershell
+cd web
+npm install
+npm run build
+cd ..
+```
+
+再在仓库根目录执行：
 
 ```powershell
 dotnet build .\src\WindowsDashboard\WindowsDashboard.csproj -c Release
@@ -33,6 +44,15 @@ dotnet publish .\src\WindowsDashboard\WindowsDashboard.csproj -c Release -r win-
 ```
 
 打开 `artifacts\win-x64\WindowsDashboard.exe`。运行自包含版本时无需额外安装 .NET。
+
+### 修改界面
+
+在 `web` 目录运行 `npm run dev`，用浏览器打开 http://localhost:5178 即可预览；不在仪表盘里时页面会用示例数据。改完运行 `npm run build` 再重新生成程序。
+
+- 窗口位置、吸附收起、热键和数据读取仍在 C# 端（`MonitorForm.cs`），每 1.2 秒把数据以 JSON 发给页面；消息格式见 `web/src/bridge.ts`。
+- 液态玻璃只能折射页面自己的内容，所以 AI 额度卡片下面有一条缓慢流动的彩色胶囊带（`App.tsx` 的 `Backdrop`），卡片边缘会把它们折射进来。
+- `web/src/components/liquid-glass` 原样复制自 Liquid Glass（MIT），只通过属性和 className 定制。
+- 旧版 GDI+ 绘制界面（`DashboardSurface.cs`、`QuotaEditor.cs`）可在 git 历史中找到。
 
 ## 使用 Codex Skill
 
