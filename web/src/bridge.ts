@@ -41,22 +41,21 @@ export type Snapshot = {
   manual: Record<string, ManualEntry>
 }
 
-export type Settings = { topMost: boolean; clickThrough: boolean; clickThroughAvailable: boolean; autoStart: boolean }
-
-/** Where the window sits on its screen, in CSS px, so the wallpaper lines up with the real one. */
-export type Backdrop = { screenW: number; screenH: number; offsetX: number; offsetY: number }
+/** `elevated`: the app runs with administrator rights, which the CPU temperature and power need. */
+export type Settings = { topMost: boolean; clickThrough: boolean; clickThroughAvailable: boolean; autoStart: boolean; elevated: boolean }
 
 type HostMessage =
   | ({ type: 'snapshot' } & Snapshot)
   | ({ type: 'settings' } & Settings)
-  | ({ type: 'backdrop' } & Backdrop)
-  /** The wallpaper of the window's screen, already sized to it; sent only when it changes. */
-  | { type: 'wallpaper'; url: string | null }
   | { type: 'openQuotaEditor' }
   | { type: 'saveResult'; ok: boolean; message?: string }
 
 export type PageMessage =
   | { type: 'ready' }
+  /** The first real readings are on screen: the host shows the window only now, so it never flashes empty. */
+  | { type: 'painted' }
+  /** Start again with administrator rights (Windows asks first). */
+  | { type: 'restartElevated' }
   | { type: 'dragStart' }
   | { type: 'busy'; busy: boolean }
   | { type: 'saveQuotas'; entries: Record<string, ManualEntry> }
@@ -105,7 +104,8 @@ export function useHost<K extends HostMessage['type']>(type: K) {
 /* ---------------- mock host for the browser ---------------- */
 
 let mockStarted = false
-let mockSettings: Settings = { topMost: true, clickThrough: false, clickThroughAvailable: true, autoStart: false }
+// Starts without administrator rights, as most launches do: no CPU temperature or power until "restartElevated".
+let mockSettings: Settings = { topMost: true, clickThrough: false, clickThroughAvailable: true, autoStart: false, elevated: false }
 let mockManual: Record<string, ManualEntry> = {}
 const mockHistory: (number | null)[] = []
 
@@ -116,8 +116,10 @@ function mockHost(message: PageMessage) {
     tick()
     setInterval(tick, 1200)
     dispatch({ type: 'settings', ...mockSettings })
-    dispatch({ type: 'wallpaper', url: null })
-    dispatch({ type: 'backdrop', screenW: 1920, screenH: 1080, offsetX: 620, offsetY: 120 })
+  }
+  if (message.type === 'restartElevated') {
+    mockSettings = { ...mockSettings, elevated: true }
+    dispatch({ type: 'settings', ...mockSettings })
   }
   if (message.type === 'setting') {
     mockSettings = { ...mockSettings, [message.key]: message.value }
@@ -162,8 +164,8 @@ function mockSnapshot(): Snapshot {
     status: '实时更新',
     hardware: {
       cpuLoad: cpu,
-      cpuTemp: 52,
-      cpuPower: 38,
+      cpuTemp: mockSettings.elevated ? 52 : null,
+      cpuPower: mockSettings.elevated ? 38 : null,
       gpuLoad: 12 + 8 * Math.random(),
       gpuTemp: 41,
       gpuFan: 1181,

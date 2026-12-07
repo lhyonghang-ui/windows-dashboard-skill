@@ -3,7 +3,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
-using Microsoft.Win32;
 
 namespace DesktopHardwareMonitor;
 
@@ -26,6 +25,7 @@ internal sealed class MonitorForm : Form
     private readonly CodexUsageService codex = new();
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 1200 };
     private readonly System.Windows.Forms.Timer dockTimer = new() { Interval = 60 };
+    private readonly System.Windows.Forms.Timer revealTimer = new() { Interval = 8000 };
     private readonly WebView2 page = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = PageBackground };
     private readonly Panel dockTab = new()
     {
@@ -37,7 +37,7 @@ internal sealed class MonitorForm : Form
     private double layoutScale = 1;
     private Point moveStart;
     private bool dragging, clickThrough, hotkeyRegistered, refreshing, pageReady;
-    private bool dragMoved, collapsed, pageBusy;
+    private bool dragMoved, collapsed, pageBusy, revealed, autoStart;
     private ScreenEdge? dockEdge = ScreenEdge.Right;
     private Rectangle expandedBounds;
     private Rectangle dockArea;
@@ -100,8 +100,12 @@ internal sealed class MonitorForm : Form
         {
             hotkeyRegistered = RegisterHotKey(Handle, HotkeyId, 3, (uint)Keys.M);
             clickThroughMenu.Enabled = hotkeyRegistered;
+            autoStart = StartupTask.IsEnabled();
+            startupMenu.Checked = autoStart;
+            // Should the page never say it has painted, show the window anyway.
+            revealTimer.Tick += (_, _) => Reveal();
+            revealTimer.Start();
             timer.Start();
-            dockTimer.Start();
             await StartPage();
             await RefreshAll(true);
         };
@@ -109,9 +113,56 @@ internal sealed class MonitorForm : Form
         {
             timer.Dispose();
             dockTimer.Dispose();
+            revealTimer.Dispose();
             UnregisterHotKey(Handle, HotkeyId);
             if (!refreshing) sensors.Dispose();
         };
+    }
+
+    /* ---------------- showing the window ---------------- */
+
+    // The window is on screen from the start but cloaked (DWM draws nothing) until the page has
+    // painted its first readings, so it never flashes an empty grey box.
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (!revealed) SetCloaked(true);
+    }
+
+    private void Reveal()
+    {
+        if (revealed || IsDisposed) return;
+        revealed = true;
+        revealTimer.Stop();
+        SetCloaked(false);
+        pointerLeftAt = null;
+        dockTimer.Start(); // folding to the edge starts only once the window can be seen
+    }
+
+    private void SetCloaked(bool cloaked)
+    {
+        int value = cloaked ? 1 : 0;
+        DwmSetWindowAttribute(Handle, DwmwaCloak, ref value, sizeof(int)); // fails harmlessly where DWM can't
+    }
+
+    /// <summary>Starts this program again with administrator rights (Windows asks first), then quits this copy.</summary>
+    private void RestartElevated()
+    {
+        if (hotkeyRegistered) UnregisterHotKey(Handle, HotkeyId);
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = true, Verb = "runas"
+            });
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // Declined at the prompt: keep running as before.
+            if (hotkeyRegistered) hotkeyRegistered = RegisterHotKey(Handle, HotkeyId, 3, (uint)Keys.M);
+            return;
+        }
+        Close();
     }
 
     /* ---------------- the page ---------------- */
@@ -180,6 +231,12 @@ internal sealed class MonitorForm : Form
                 SendSettings();
                 SendSnapshot();
                 break;
+            case "painted":
+                BeginInvoke(Reveal);
+                break;
+            case "restartElevated":
+                BeginInvoke(RestartElevated);
+                break;
             case "dragStart":
                 BeginInvoke(() =>
                 {
@@ -215,9 +272,9 @@ internal sealed class MonitorForm : Form
         topMost = TopMost,
         clickThrough,
         clickThroughAvailable = hotkeyRegistered,
-        autoStart = IsAutoStart()
+        autoStart,
+        elevated = SensorService.IsElevated
     });
-
 
     private void SendSnapshot()
     {
@@ -546,12 +603,15 @@ internal sealed class MonitorForm : Form
         topMenu.Click += (_, _) => ApplySetting("topMost", !topMenu.Checked);
         clickThroughMenu = new("鼠标穿透") { Enabled = false };
         clickThroughMenu.Click += (_, _) => ApplySetting("clickThrough", !clickThroughMenu.Checked);
-        startupMenu = new("开机启动") { Checked = IsAutoStart() };
+        startupMenu = new("开机启动（以管理员权限）");
         startupMenu.Click += (_, _) => ApplySetting("autoStart", !startupMenu.Checked);
         var edit = new ToolStripMenuItem("录入 AI 额度", null, (_, _) => RequestQuotaEditor());
         var reset = new ToolStripMenuItem("吸附到右上方", null, (_, _) => DockRight(CurrentDockScreen()));
         var exit = new ToolStripMenuItem("退出", null, (_, _) => Close());
-        menu.Items.AddRange([topMenu, clickThroughMenu, startupMenu, reset, edit, new ToolStripSeparator(), exit]);
+        menu.Items.AddRange([topMenu, clickThroughMenu, startupMenu, reset, edit]);
+        if (!SensorService.IsElevated)
+            menu.Items.Add(new ToolStripMenuItem("以管理员身份重启", null, (_, _) => RestartElevated()));
+        menu.Items.AddRange([new ToolStripSeparator(), exit]);
         ContextMenuStrip = menu;
     }
 
@@ -566,12 +626,10 @@ internal sealed class MonitorForm : Form
                 if (hotkeyRegistered) SetClickThrough(on);
                 break;
             case "autoStart":
-                try { SetAutoStart(on); }
-                catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
-                {
-                    MessageBox.Show(this, "当前 Windows 权限无法更改开机启动。", "开机启动");
-                }
-                startupMenu.Checked = IsAutoStart();
+                // Asks once (UAC); declining just leaves things as they were.
+                StartupTask.Set(on);
+                autoStart = StartupTask.IsEnabled();
+                startupMenu.Checked = autoStart;
                 break;
         }
         SendSettings();
@@ -606,36 +664,13 @@ internal sealed class MonitorForm : Form
         base.WndProc(ref message);
     }
 
-    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string StartupValue = "DesktopHardwareMonitor";
-
-    private static bool IsAutoStart()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-            return string.Equals(key?.GetValue(StartupValue) as string, $"\"{Environment.ProcessPath}\"",
-                StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
-        {
-            return false;
-        }
-    }
-
-    private static void SetAutoStart(bool on)
-    {
-        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-        if (on) key.SetValue(StartupValue, $"\"{Environment.ProcessPath}\"");
-        else key.DeleteValue(StartupValue, false);
-    }
-
-    private const int WmNcLButtonDown = 0xA1;
+    private const int WmNcLButtonDown = 0xA1, DwmwaCloak = 13;
     private static readonly IntPtr HtCaption = 2;
 
     [DllImport("user32.dll")]static extern bool RegisterHotKey(IntPtr h,int id,uint mod,uint key);[DllImport("user32.dll")]static extern bool UnregisterHotKey(IntPtr h,int id);[DllImport("user32.dll")]static extern int GetWindowLong(IntPtr h,int n);[DllImport("user32.dll")]static extern int SetWindowLong(IntPtr h,int n,int v);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr window);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 }

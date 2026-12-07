@@ -31,8 +31,7 @@ internal sealed class SensorService : IDisposable
     private void Open()
     {
         _initialized = true;
-        using var identity = WindowsIdentity.GetCurrent();
-        bool elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        bool elevated = IsElevated;
         _computer = new Computer
         {
             IsCpuEnabled = elevated,
@@ -72,7 +71,57 @@ internal sealed class SensorService : IDisposable
             foreach (var hardware in _computer.Hardware)
                 ReadHardware(hardware, result);
         }
+        if (result.DiskLoad is null || result.DiskRead is null || result.DiskWrite is null)
+            ReadDiskCounters(result);
         return result;
+    }
+
+    // Windows' own disk counters: they need no administrator rights, unlike the storage sensors.
+    private System.Diagnostics.PerformanceCounter[]? _diskCounters;
+    private bool _diskCountersFailed;
+
+    private void ReadDiskCounters(SensorSnapshot result)
+    {
+        if (_diskCountersFailed) return;
+        try
+        {
+            if (_diskCounters is null)
+            {
+                _diskCounters =
+                [
+                    new("PhysicalDisk", "Disk Read Bytes/sec", "_Total", true),
+                    new("PhysicalDisk", "Disk Write Bytes/sec", "_Total", true),
+                    new("PhysicalDisk", "% Idle Time", "_Total", true)
+                ];
+                // The first sample of a rate is always 0: take it now, report from the next read.
+                foreach (var counter in _diskCounters) counter.NextValue();
+                return;
+            }
+            result.DiskRead ??= Math.Max(0, _diskCounters[0].NextValue());
+            result.DiskWrite ??= Math.Max(0, _diskCounters[1].NextValue());
+            result.DiskLoad ??= Math.Clamp(100 - _diskCounters[2].NextValue(), 0, 100);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+        {
+            _diskCountersFailed = true;
+            DisposeDiskCounters();
+        }
+    }
+
+    private void DisposeDiskCounters()
+    {
+        foreach (var counter in _diskCounters ?? []) counter.Dispose();
+        _diskCounters = null;
+    }
+
+    /// <summary>Whether this process runs with administrator rights (the CPU sensors need them).</summary>
+    internal static bool IsElevated
+    {
+        get
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
     }
 
     private static void ReadHardware(IHardware hardware, SensorSnapshot result)
@@ -138,6 +187,7 @@ internal sealed class SensorService : IDisposable
         try { _computer?.Close(); }
         catch (Exception) { }
         _computer = null;
+        DisposeDiskCounters();
     }
 
     [StructLayout(LayoutKind.Sequential)]

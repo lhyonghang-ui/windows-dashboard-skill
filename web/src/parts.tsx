@@ -134,11 +134,11 @@ function QuotaSide({ label, window: q, now, color }: { label: string; window: Qu
   )
 }
 
-export function QuotaCard({ quota, name, now }: { quota: Quota | undefined; name: string; now: number }) {
+export function QuotaCard({ quota, name, now, live }: { quota: Quota | undefined; name: string; now: number; live: boolean }) {
   const color = PROVIDER_COLOR[name] ?? ACCENT.blue
   return (
-    // `live`: colour slides behind these cards, so they repaint it every frame.
-    <GlassCard live role="group" aria-label={`${name} 额度`} className="flex flex-col gap-3 rounded-[24px] px-4 pt-3.5 pb-3">
+    // `live`: while colour slides behind these cards they repaint it every frame; still, they don't.
+    <GlassCard live={live} role="group" aria-label={`${name} 额度`} className="flex flex-col gap-3 rounded-[24px] px-4 pt-3.5 pb-3">
       <div className="flex items-center gap-2">
         <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />
         <span className="truncate text-[16px] font-semibold">{name}</span>
